@@ -165,6 +165,8 @@ pub struct CuratedSeries {
     pub context_len: Option<f64>,
     /// GPU memory actually in use, in GB — SGLang reports these directly,
     /// so unlike vLLM there is no need to infer bytes from token counts.
+    /// Per TP rank (one GPU of each pipeline stage, stages summed), NOT the
+    /// deployment total: scale by `ServerInfo::gpus_per_stage` for that.
     pub weight_memory_gb: Option<f64>,
     pub kv_cache_memory_gb: Option<f64>,
     pub graph_memory_gb: Option<f64>,
@@ -406,26 +408,19 @@ pub fn curate(scrape: &ScrapeText) -> CuratedScrape {
                     s.context_len = Some(v)
                 });
             }
-            // GPU memory, in GB, straight from the server.
+            // GPU memory, in GB, straight from the server — per GPU, not
+            // per deployment (see [`memory_gauge`]).
             "sglang:weight_memory_usage_gb" => {
-                intensive_gauge(family, &mut out, "gpu_memory", |s, v| {
-                    s.weight_memory_gb = Some(v)
-                });
+                memory_gauge(family, &mut out, |s, v| s.weight_memory_gb = Some(v));
             }
             "sglang:kv_cache_memory_usage_gb" => {
-                intensive_gauge(family, &mut out, "gpu_memory", |s, v| {
-                    s.kv_cache_memory_gb = Some(v)
-                });
+                memory_gauge(family, &mut out, |s, v| s.kv_cache_memory_gb = Some(v));
             }
             "sglang:graph_memory_usage_gb" => {
-                intensive_gauge(family, &mut out, "gpu_memory", |s, v| {
-                    s.graph_memory_gb = Some(v)
-                });
+                memory_gauge(family, &mut out, |s, v| s.graph_memory_gb = Some(v));
             }
             "sglang:startup_available_gpu_memory_gb" => {
-                intensive_gauge(family, &mut out, "gpu_memory", |s, v| {
-                    s.startup_free_memory_gb = Some(v)
-                });
+                memory_gauge(family, &mut out, |s, v| s.startup_free_memory_gb = Some(v));
             }
             // Frontend metrics: labelled by endpoint/component, never by
             // model, so they land on the endpoint-global info instead.
@@ -697,6 +692,61 @@ fn intensive_gauge_inner(
     if any {
         push_capability(&mut out.capabilities, cap);
     }
+}
+
+/// GPU memory gauge. Every scheduler measures only its own GPU, and by
+/// default only TP rank 0 reports, so the value is "one GPU of each pipeline
+/// stage": TP ranks are symmetric and projected to the smallest
+/// `(tp_rank, moe_ep_rank)`, while pipeline stages hold different layers and
+/// sum. Residual labels (`phase` on graph memory) are separate pools and sum
+/// too. The result is still per TP rank — the UI scales it by the TP share
+/// from `/server_info` (see `ServerInfo::gpus_per_stage`).
+fn memory_gauge(
+    family: &MetricFamily,
+    out: &mut CuratedScrape,
+    set: impl Fn(&mut CuratedSeries, f64),
+) {
+    type Stage = (SeriesKey, Option<RankVal>);
+    let stage_of = |labels: &super::model::LabelSet| -> Option<(Stage, RankTuple)> {
+        let key = series_key(labels)?;
+        let rank = RankTuple(
+            rank_val(labels, "tp_rank"),
+            None,
+            rank_val(labels, "moe_ep_rank"),
+        );
+        Some(((key, rank_val(labels, "pp_rank")), rank))
+    };
+    let mut min_rank: BTreeMap<Stage, RankTuple> = BTreeMap::new();
+    for sample in &family.samples {
+        let Some((stage, rank)) = stage_of(&sample.labels) else {
+            continue;
+        };
+        min_rank
+            .entry(stage)
+            .and_modify(|m| {
+                if rank < *m {
+                    *m = rank.clone();
+                }
+            })
+            .or_insert(rank);
+    }
+    let mut totals: BTreeMap<SeriesKey, f64> = BTreeMap::new();
+    for sample in &family.samples {
+        let Some((stage, rank)) = stage_of(&sample.labels) else {
+            continue;
+        };
+        if !sample.value.is_finite() || min_rank.get(&stage) != Some(&rank) {
+            continue;
+        }
+        *totals.entry(stage.0).or_insert(0.0) += sample.value;
+    }
+    if totals.is_empty() {
+        return;
+    }
+    for (key, v) in totals {
+        set(out.series.entry(key).or_default(), v);
+    }
+    push_capability(&mut out.capabilities, "gpu_memory");
 }
 
 /// Extensive gauge (a count of things): residual children (`pid`) sum.
@@ -1227,6 +1277,32 @@ sglang:num_running_reqs{model_name="m"} 0.0
         }];
         assert_eq!(s.kv_cache_usage, None);
         assert_eq!(s.running, Some(0.0));
+    }
+
+    #[test]
+    fn gpu_memory_is_per_tp_rank_with_pipeline_stages_and_phases_summed() {
+        // TP ranks are near-identical copies of one GPU each (projected);
+        // pipeline stages hold different layers and graph phases are
+        // separate pools (both summed).
+        let text = r#"
+# TYPE sglang:kv_cache_memory_usage_gb gauge
+sglang:kv_cache_memory_usage_gb{model_name="m",pp_rank="0",tp_rank="0"} 4.0
+sglang:kv_cache_memory_usage_gb{model_name="m",pp_rank="0",tp_rank="1"} 4.01
+sglang:kv_cache_memory_usage_gb{model_name="m",pp_rank="1",tp_rank="0"} 3.5
+sglang:kv_cache_memory_usage_gb{model_name="m",pp_rank="1",tp_rank="1"} 3.51
+# TYPE sglang:graph_memory_usage_gb gauge
+sglang:graph_memory_usage_gb{model_name="m",phase="prefill",pp_rank="0",tp_rank="0"} 1.5
+sglang:graph_memory_usage_gb{model_name="m",phase="decode",pp_rank="0",tp_rank="0"} 0.5
+"#;
+        let curated = curate(&parse_text(text));
+        let s = &curated.series[&SeriesKey {
+            model: "m".into(),
+            engine_type: None,
+            dp_rank: None,
+        }];
+        assert_eq!(s.kv_cache_memory_gb, Some(7.5));
+        assert_eq!(s.graph_memory_gb, Some(2.0));
+        assert!(curated.has("gpu_memory"));
     }
 
     #[test]

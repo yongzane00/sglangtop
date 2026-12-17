@@ -99,10 +99,11 @@ sglangtop --no-record                            # disable usage recording
 sglangtop --completions bash                     # shell completions
 ```
 
-The seat grid is automatic: sglangtop reads the server's
-`--max-running-requests` from `/server_info`, so every slot shows, occupied
-or free. The `@CAP` suffix (or `max_running` in the config file) only
-overrides it. The TTFT dials turn amber past `ttft_warn_ms` and red past
+The seat grid is automatic: sglangtop reads from `/server_info` the
+running-request cap the scheduler actually enforces (on hybrid models that is
+often well below `--max-running-requests`), so every slot shows, occupied or
+free. The `@CAP` suffix (or `max_running` in the config file) only overrides
+it. The TTFT dials turn amber past `ttft_warn_ms` and red past
 `ttft_crit_ms` (2 s and 10 s unless the config file says otherwise).
 
 Recording is on by default (`~/.local/share/sglangtop/usage.db`, 30-day

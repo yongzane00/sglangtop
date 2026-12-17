@@ -348,9 +348,10 @@ fn kv_reading(e: &EndpointState) -> kvbar::Kv {
 }
 
 /// Seats per data-parallel rank. The cap is the configured `max_running`
-/// when set, else the server's own `--max-running-requests` from
-/// `/server_info`, so unlike a vLLM dashboard the grid usually shows every
-/// slot without anyone configuring anything. Each rank runs its own
+/// when set, else the cap the server's scheduler actually enforces (from
+/// `/server_info`; hybrid models clamp `--max-running-requests` to their
+/// mamba state slots), so unlike a vLLM dashboard the grid usually shows
+/// every slot without anyone configuring anything. Each rank runs its own
 /// scheduler, so the cap applies to each separately.
 fn seats_reading(app: &App, index: usize, e: &EndpointState) -> seats::Seats {
     let configured = app.config.endpoints.get(index).and_then(|c| c.max_running);
