@@ -56,8 +56,8 @@ url = "http://10.0.0.21:30000"
 # Sends "Authorization: Bearer <value of $SPARK_A_SGLANG_TOKEN>".
 bearer_token_env = "SPARK_A_SGLANG_TOKEN"
 # Override for the running-requests capacity bar. Normally UNNECESSARY:
-# sglangtop reads the server's --max-running-requests from /server_info
-# automatically; set this only to display a different cap.
+# sglangtop reads the server's enforced running-request cap from
+# /server_info automatically; set this only to display a different cap.
 # (CLI equivalent: an @CAP suffix, e.g. `-e spark-a=https://10.0.0.21:8443@8`.)
 # max_running = 48
 

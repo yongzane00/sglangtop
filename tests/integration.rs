@@ -179,7 +179,8 @@ async fn full_pipeline_against_mock_server() {
     assert_eq!(info.max_running_requests, Some(48));
     assert_eq!(info.enable_metrics, Some(true));
     assert_eq!(info.pd_role(), None); // "null" string means unified
-    assert_eq!(state.effective_max_running(None), Some(48));
+    // The scheduler's enforced cap, not the configured 48.
+    assert_eq!(state.effective_max_running(None), Some(26));
     assert_eq!(
         state
             .served_models

@@ -36,6 +36,11 @@ files before changing `normalize.rs`.
 - Reporting gate: by default only the `attn_tp_rank == 0` scheduler reports;
   with `--enable-metrics-for-all-schedulers` every TP rank exports
   near-identical duplicates. **Never sum across ranks.**
+- Exception: the `*_memory_usage_gb` / `startup_available_gpu_memory_gb`
+  gauges are **per GPU**. Rank 0's figure is one GPU of its pipeline stage,
+  so the deployment total is that figure × the TP share (`tp_size`, or
+  `tp_size / dp_size` per DP-attention series), summed over `pp_rank`
+  stages. `graph_memory_usage_gb` also fans out by `phase`; phases sum.
 
 ## Counter attribution — the trap that shapes the rate design
 

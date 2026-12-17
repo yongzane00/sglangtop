@@ -115,10 +115,51 @@ pub struct ServerInfo {
     pub enable_metrics: Option<bool>,
     pub dp_size: Option<u32>,
     pub tp_size: Option<u32>,
+    pub pp_size: Option<u32>,
     pub served_model_name: Option<String>,
+    /// Live scheduler facts, one entry per DP rank.
+    pub internal_states: Vec<InternalState>,
+}
+
+/// The slice of a `/server_info` `internal_states` entry we read. Each entry
+/// also repeats the full ServerArgs; those are ignored.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct InternalState {
+    /// The running-request cap the scheduler actually enforces, after SGLang
+    /// clamps `--max-running-requests` (e.g. to the mamba state slots on
+    /// hybrid models — 48 configured can be 6 in practice).
+    pub effective_max_running_requests_per_dp: Option<u64>,
 }
 
 impl ServerInfo {
+    /// Running-request cap per DP rank: the scheduler's enforced value when
+    /// it reports one (the tightest rank, so no seat is drawn that a rank
+    /// cannot fill), else the configured `--max-running-requests`.
+    pub fn max_running_per_rank(&self) -> Option<u64> {
+        self.internal_states
+            .iter()
+            .filter_map(|s| s.effective_max_running_requests_per_dp)
+            .filter(|&n| n > 0)
+            .min()
+            .or(self.max_running_requests)
+    }
+
+    /// GPUs one curated series' per-GPU memory figure stands for, within
+    /// each pipeline stage. `tp_size` counts every GPU of a stage; under DP
+    /// attention (series carry `dp_rank`) those GPUs split evenly across the
+    /// DP groups, each reporting as its own series.
+    pub fn gpus_per_stage(&self, dp_ranked: bool) -> Option<u32> {
+        let tp = self.tp_size.filter(|&n| n > 0)?;
+        if !dp_ranked {
+            return Some(tp);
+        }
+        match self.dp_size.filter(|&n| n > 0) {
+            Some(dp) if tp % dp == 0 => Some(tp / dp),
+            _ => None,
+        }
+    }
+
     /// The PD-disaggregation role, when the server runs disaggregated.
     /// Filters out SGLang's literal `"null"` string for the unified mode.
     pub fn pd_role(&self) -> Option<&str> {
@@ -407,7 +448,7 @@ impl EndpointState {
         configured.map(u64::from).or_else(|| {
             self.server_info
                 .as_ref()
-                .and_then(|i| i.max_running_requests)
+                .and_then(ServerInfo::max_running_per_rank)
         })
     }
 
@@ -988,6 +1029,35 @@ pub fn staleness_threshold(refresh_interval: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpus_per_stage_splits_tp_across_dp_attention_groups() {
+        let si = ServerInfo {
+            tp_size: Some(8),
+            dp_size: Some(4),
+            ..Default::default()
+        };
+        assert_eq!(si.gpus_per_stage(false), Some(8));
+        assert_eq!(si.gpus_per_stage(true), Some(2));
+        // Unknown topology stays unknown, never a guessed 1.
+        assert_eq!(ServerInfo::default().gpus_per_stage(false), None);
+    }
+
+    #[test]
+    fn max_running_prefers_the_schedulers_enforced_cap() {
+        let mut si = ServerInfo {
+            max_running_requests: Some(48),
+            ..Default::default()
+        };
+        assert_eq!(si.max_running_per_rank(), Some(48));
+        // Hybrid model: mamba slots clamp 48 down; the tightest rank wins.
+        si.internal_states = [11, 6]
+            .map(|n| InternalState {
+                effective_max_running_requests_per_dp: Some(n),
+            })
+            .to_vec();
+        assert_eq!(si.max_running_per_rank(), Some(6));
+    }
 
     fn scrape(at: Instant, secs_offset: f64, text: &str) -> ScrapeOutcome {
         ScrapeOutcome {

@@ -134,7 +134,7 @@ pub fn draw_info(frame: &mut Frame, app: &App, e: &EndpointState, area: Rect) {
 
     // Topology and features, from /server_info.
     if let Some(si) = &e.server_info {
-        let par: Vec<String> = [("tp", si.tp_size), ("dp", si.dp_size)]
+        let par: Vec<String> = [("tp", si.tp_size), ("pp", si.pp_size), ("dp", si.dp_size)]
             .into_iter()
             .filter_map(|(k, v)| v.map(|v| format!("{k}{v}")))
             .collect();
@@ -158,20 +158,61 @@ pub fn draw_info(frame: &mut Frame, app: &App, e: &EndpointState, area: Rect) {
         );
     }
 
-    // GPU memory — measured, in GB.
+    // GPU memory — measured, in GB. Each series reports one GPU per pipeline
+    // stage, so scale by the GPUs it stands for; without `/server_info` the
+    // share is unknown and the figure is labelled as the single rank it is.
+    let gpus = |key: &crate::metrics::normalize::SeriesKey| {
+        e.server_info
+            .as_ref()
+            .and_then(|si| si.gpus_per_stage(key.dp_rank.is_some()))
+    };
+    let memory = |get: fn(&crate::metrics::normalize::CuratedSeries) -> Option<f64>| {
+        let c = e.curated.as_ref()?;
+        let mut per_rank = 0.0;
+        let mut total = Some(0.0);
+        let mut any = false;
+        for (key, s) in &c.series {
+            let Some(v) = get(s) else { continue };
+            any = true;
+            per_rank += v;
+            total = total.zip(gpus(key)).map(|(t, n)| t + v * f64::from(n));
+        }
+        any.then_some((per_rank, total))
+    };
+    let stages = e
+        .server_info
+        .as_ref()
+        .and_then(|si| si.pp_size)
+        .filter(|&n| n > 0)
+        .unwrap_or(1);
+    let gpu_count = e.curated.as_ref().and_then(|c| {
+        c.series
+            .keys()
+            .map(gpus)
+            .try_fold(0, |acc, n| n.map(|n| acc + n * stages))
+    });
     let mem = [
-        ("weights", series_sum(|s| s.weight_memory_gb)),
-        ("kv cache", series_sum(|s| s.kv_cache_memory_gb)),
-        ("cuda graphs", series_sum(|s| s.graph_memory_gb)),
+        ("weights", memory(|s| s.weight_memory_gb)),
+        ("kv cache", memory(|s| s.kv_cache_memory_gb)),
+        ("cuda graphs", memory(|s| s.graph_memory_gb)),
+        // Measured once at startup; not live headroom.
+        ("free at startup", memory(|s| s.startup_free_memory_gb)),
     ];
     for (label, value) in mem {
-        if let Some(gb) = value {
-            row(label, format!("{gb:.2} GB"), t.secondary);
-        }
-    }
-    if let Some(free) = series_sum(|s| s.startup_free_memory_gb) {
-        // Measured once at startup; not live headroom.
-        row("free at startup", format!("{free:.2} GB"), t.dim);
+        let Some((per_rank, total)) = value else {
+            continue;
+        };
+        let text = match (total, gpu_count) {
+            (Some(gb), Some(n)) if n > 1 => format!("{gb:.2} GB · {n} GPUs"),
+            (Some(gb), _) => format!("{gb:.2} GB"),
+            (None, _) => format!("{per_rank:.2} GB (tp rank 0)"),
+        };
+        let style = if label == "free at startup" {
+            t.dim
+        } else {
+            t.secondary
+        };
+        row(label, text, style);
     }
 
     // Frontend counters.
